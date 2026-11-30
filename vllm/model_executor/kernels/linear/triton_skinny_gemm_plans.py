@@ -31,7 +31,8 @@ SM120_TRITON_SKINNY_GEMM_PLANS: dict[
     str, dict[tuple[int, int], TritonSkinnyGemmPlan]
 ] = {
     "bf16": {
-        # Unquantized layers: the MTP layer, GDN in_proj_ba and the LM head.
+        # Unquantized layers: the MTP layer, GDN in_proj_ba, the LM head and,
+        # in some checkpoints, the other GDN projections.
         # LM head.
         (248320, 2560): {
             1: _C(64, 128, 1, 4, 4),
@@ -43,6 +44,23 @@ SM120_TRITON_SKINNY_GEMM_PLANS: dict[
             24: _C(32, 128, 1, 4, 4),
             32: _C(32, 128, 1, 4, 4),
             48: _C(64, 128, 1, 4, 4),
+        },
+        # GDN in_proj_qkvz, in checkpoints that keep the GDN layers in BF16
+        # (e.g. RedHatAI/Qwen3.5-4B-FP8-dynamic).
+        (12288, 2560): {
+            1: _C(16, 128, 1, 4, 3),
+            2: _C(32, 128, 1, 4, 3),
+            3: _C(32, 128, 1, 4, 3),
+            4: _C(32, 128, 1, 4, 3),
+            6: _C(32, 128, 1, 4, 3),
+            8: _C(64, 128, 1, 8, 3),
+            9: _C(32, 128, 1, 4, 3),
+            12: _C(32, 128, 1, 4, 3),
+            16: _C(32, 128, 1, 4, 3),
+            24: _C(32, 128, 1, 8, 3),
+            32: _C(32, 128, 1, 4, 3),
+            48: _C(64, 64, 1, 4, 4),
+            64: _C(128, 128, 1, 8, 3),
         },
         # MLP gate/up.
         (18432, 2560): {

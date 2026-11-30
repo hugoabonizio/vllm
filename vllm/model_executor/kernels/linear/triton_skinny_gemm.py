@@ -34,7 +34,8 @@ class TritonSkinnyGemmConfig:
     num_warps: int = 4
     num_stages: int = 4
     block_m: int | None = None
-    """Rows per program; by default the token count rounded up to 16-128."""
+    """Rows per program; by default the token count rounded up to 16, 32 or
+    64, which keeps every tile shape within SM120's 99 KiB of shared memory."""
 
 
 @triton.jit
@@ -122,7 +123,7 @@ def _split_k_reduce_kernel(
 
 
 def _default_block_m(m: int) -> int:
-    return 16 if m <= 16 else 32 if m <= 32 else 64 if m <= 64 else 128
+    return 16 if m <= 16 else 32 if m <= 32 else 64
 
 
 def triton_skinny_gemm(
