@@ -7,6 +7,13 @@ from collections.abc import Sequence
 import torch
 
 from vllm import _custom_ops as ops
+from vllm.model_executor.kernels.linear.triton_skinny_gemm import triton_skinny_gemm
+from vllm.model_executor.kernels.linear.triton_skinny_gemm_plans import (
+    TritonSkinnyGemmPlan,
+    get_triton_skinny_gemm_plan,
+    select_triton_skinny_gemm_config,
+)
+from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.quantization.input_quant_fp8 import QuantFP8
 from vllm.model_executor.layers.quantization.utils import replace_parameter
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
@@ -156,6 +163,8 @@ class CutlassFP8ScaledMMLinearKernel(FP8ScaledMMLinearKernel):
         self, c: FP8ScaledMMLinearLayerConfig, layer_param_names: Sequence[str]
     ) -> None:
         self.logical_output_size = c.weight_shape[0]
+        self.w8a8_plan: TritonSkinnyGemmPlan | None = None
+        self.w8a16_plan: TritonSkinnyGemmPlan | None = None
         super().__init__(c, layer_param_names)
 
     @classmethod
@@ -208,6 +217,13 @@ class CutlassFP8ScaledMMLinearKernel(FP8ScaledMMLinearKernel):
         # keep the logical output width so runtime can slice away static padding.
         self.logical_output_size = weight.shape[1]
 
+        # Few-token GEMMs of planned shapes run the Triton skinny kernel; only
+        # dynamic per-token activations, whose scales it reads per row.
+        if self.config.activation_quant_key == kFp8DynamicTokenSym:
+            k, n = weight.shape
+            self.w8a8_plan = get_triton_skinny_gemm_plan("w8a8", n, k)
+            self.w8a16_plan = get_triton_skinny_gemm_plan("w8a16", n, k)
+
         pad_k = (16 - weight.shape[0] % 16) % 16
         pad_n = (16 - weight.shape[1] % 16) % 16
         if pad_k == 0 and pad_n == 0:
@@ -231,6 +247,41 @@ class CutlassFP8ScaledMMLinearKernel(FP8ScaledMMLinearKernel):
             replace_parameter(layer, weight_scale_name, padded_scale.data)
             getattr(layer, weight_name).weight_loader = self.padded_weight_loader
 
+    def apply_weights(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor | QuantizedActivation,
+        bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        # W8A16 for few tokens: skips the activation quantization kernel and
+        # keeps the activation in 16 bits.
+        if (
+            self.w8a16_plan is not None
+            and bias is None
+            and isinstance(x, torch.Tensor)
+            and x.dtype in (torch.bfloat16, torch.float16)
+            and not torch.compiler.is_compiling()
+        ):
+            x_2d = x.reshape(-1, x.shape[-1])
+            config = select_triton_skinny_gemm_config(self.w8a16_plan, x_2d.shape[0])
+            w, w_s, _, _ = self._get_layer_params(layer)
+            if (
+                config is not None
+                and x_2d.stride(1) == 1
+                and w.stride(0) == 1
+                and w_s.numel() == w.shape[1]
+            ):
+                output = triton_skinny_gemm(
+                    x_2d,
+                    w.t(),
+                    config,
+                    "w8a16",
+                    w_scale=w_s.reshape(-1),
+                    out_dtype=self.config.out_dtype or x.dtype,
+                )
+                return output.view(*x.shape[:-1], w.shape[1])
+        return super().apply_weights(layer, x, bias)
+
     def apply_scaled_mm(
         self,
         *,
@@ -252,6 +303,34 @@ class CutlassFP8ScaledMMLinearKernel(FP8ScaledMMLinearKernel):
             A = self._pad_to_alignment(A, dim=1, alignment=16)
         if pad_n > 0 and bias is not None:
             bias = self._pad_to_alignment(bias, dim=0, alignment=16)
+
+        # The choice depends on the token count, so it is made only outside
+        # torch.compile (e.g. under breakable CUDA graphs).
+        if (
+            self.w8a8_plan is not None
+            and bias is None
+            and pad_k == 0
+            and pad_n == 0
+            and not torch.compiler.is_compiling()
+        ):
+            config = select_triton_skinny_gemm_config(self.w8a8_plan, A.shape[0])
+            if (
+                config is not None
+                and As.numel() == A.shape[0]
+                and Bs.numel() == output_size
+                and A.stride(1) == 1
+                and B.stride(0) == 1
+            ):
+                output = triton_skinny_gemm(
+                    A,
+                    B.t(),
+                    config,
+                    "w8a8",
+                    x_scale=As.reshape(-1),
+                    w_scale=Bs.reshape(-1),
+                    out_dtype=out_dtype,
+                )
+                return output.view(*output_shape[:-1], output_size)
 
         output = ops.cutlass_scaled_mm(
             A, B, out_dtype=out_dtype, scale_a=As, scale_b=Bs, bias=bias
