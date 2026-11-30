@@ -80,16 +80,54 @@ def test_tracks_bf16_head_through_logits_processor(
 
 
 @requires_cuda
-@pytest.mark.parametrize("quantization", ["fp8", NVFP4])
+@pytest.mark.parametrize(
+    ("quantization", "max_rel_err"),
+    [(None, 0.01), ("fp8", 0.05), pytest.param("nvfp4", 0.15, marks=requires_nvfp4)],
+)
+def test_vocab_subset_copy_drafts_only_listed_tokens(
+    default_vllm_config, dist_init, monkeypatch, quantization, max_rel_err
+):
+    """A copy restricted to a token subset tracks the target's logits on the
+    subset and gives every other token -inf, at the full vocabulary width."""
+    head = _target_head(monkeypatch)
+    # Ends next to the padded rows of the target head.
+    token_ids = torch.arange(1, VOCAB, 3, device="cuda")
+    draft_head = quantized_lm_head_copy(head, quantization, token_ids)
+    assert draft_head.weight.shape[0] < VOCAB
+
+    logits_processor = LogitsProcessor(VOCAB)
+    hidden = torch.randn(256, HIDDEN, device="cuda", dtype=torch.bfloat16)
+    ref = logits_processor(head, hidden).float()[:, token_ids]
+    out = logits_processor(draft_head, hidden).float()
+    assert out.shape == (256, VOCAB)
+    outside = torch.ones(VOCAB, dtype=torch.bool, device="cuda")
+    outside[token_ids] = False
+    assert torch.isneginf(out[:, outside]).all()
+    assert ((out[:, token_ids] - ref).norm() / ref.norm()).item() < max_rel_err
+    top = logits_processor.get_top_tokens(draft_head, hidden)
+    assert torch.equal(top, out.argmax(-1))
+
+
+@requires_cuda
+@pytest.mark.parametrize(
+    ("quantization", "subset"),
+    [
+        ("fp8", False),
+        pytest.param("nvfp4", False, marks=requires_nvfp4),
+        ("fp8", True),
+        (None, True),
+    ],
+)
 def test_refresh_follows_target_update(
-    default_vllm_config, dist_init, monkeypatch, quantization
+    default_vllm_config, dist_init, monkeypatch, quantization, subset
 ):
     """After the target's weights change, the copy is re-derived in place: it
-    equals a fresh quantization of the new target, keeps its storage, and
-    frees the temporary copy without waiting for the cycle collector."""
+    equals a fresh copy of the new target, keeps its storage, and frees the
+    temporary copy without waiting for the cycle collector."""
     head = _target_head(monkeypatch)
+    token_ids = torch.arange(0, VOCAB, 2, device="cuda") if subset else None
     drafter = torch.nn.Module()
-    drafter.lm_head = quantized_lm_head_copy(head, quantization)
+    drafter.lm_head = quantized_lm_head_copy(head, quantization, token_ids)
     ptrs = {k: t.data_ptr() for k, t in _tensors(drafter.lm_head).items()}
 
     new_weight = _target_head(monkeypatch, seed=1).weight.detach()
@@ -102,7 +140,7 @@ def test_refresh_follows_target_update(
     finally:
         gc.enable()
 
-    expected = _tensors(quantized_lm_head_copy(head, quantization))
+    expected = _tensors(quantized_lm_head_copy(head, quantization, token_ids))
     for name, tensor in _tensors(drafter.lm_head).items():
         assert tensor.data_ptr() == ptrs[name]
         if name != "workspace":

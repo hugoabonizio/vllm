@@ -88,6 +88,9 @@ def direct_reload_refusal(config: VllmConfig) -> str | None:
         # after `begin` the draft's quantized lm_head is a view of the target
         # lm_head's storage: post-load processing would write it there
         return "draft_lm_head_quantization"
+    if spec is not None and spec.draft_lm_head_vocab is not None:
+        # the same swap to the target lm_head as above
+        return "draft_lm_head_vocab"
     transfer = config.weight_transfer_config
     if transfer is not None and transfer.backend == "sharded_rdt":
         # its replay plan is baked by a layerwise (meta) dry run

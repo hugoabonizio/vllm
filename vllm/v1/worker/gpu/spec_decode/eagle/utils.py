@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import json
 from typing import Literal
 
 import torch
@@ -41,35 +42,56 @@ def _should_share(eagle: nn.Module, flag: str, draft, target) -> bool:
     return torch.equal(w, target_w)
 
 
+def _load_draft_vocab(path: str, lm_head: nn.Module) -> torch.Tensor:
+    """The sorted, unique token ids listed in the JSON file at `path`."""
+    with open(path) as f:
+        ids = json.load(f)
+    vocab_size = lm_head.org_vocab_size
+    if not (
+        isinstance(ids, list)
+        and ids
+        and all(type(i) is int and 0 <= i < vocab_size for i in ids)
+    ):
+        raise ValueError(
+            f"draft_lm_head_vocab {path!r} must be a non-empty JSON list of token "
+            f"ids in [0, {vocab_size})."
+        )
+    return torch.tensor(sorted(set(ids)), device=lm_head.weight.device)
+
+
 def share_target_lm_head(
     draft_model: nn.Module,
     target_lm_head: nn.Module | None,
     quantization: Literal["fp8", "nvfp4"] | None,
     can_share: bool = True,
+    vocab_path: str | None = None,
 ) -> nn.Module | None:
-    """Install the target lm_head, or its quantized copy, on a drafter that
-    shares it. Returns the installed head, or None if the drafter keeps its own.
+    """Install the target lm_head, or its quantized and/or vocabulary-subset
+    copy, on a drafter that shares it. Returns the installed head, or None if
+    the drafter keeps its own.
     """
     if quantization is not None and getattr(
         draft_model, "quantizes_own_lm_head", False
     ):
         # The drafter built its own lm_head with this quantization.
         return None
+    derived = quantization is not None or vocab_path is not None
     draft_lm_head = getattr(draft_model, "lm_head", None)
     if not (
         can_share
         and target_lm_head is not None
         and _should_share(draft_model, "has_own_lm_head", draft_lm_head, target_lm_head)
     ):
-        if quantization is not None:
+        if derived:
             raise ValueError(
-                "draft_lm_head_quantization needs a drafter that shares the "
-                "target lm_head."
+                "draft_lm_head_quantization and draft_lm_head_vocab need a "
+                "drafter that shares the target lm_head."
             )
         return None
     head = target_lm_head
-    if quantization is not None:
-        head = quantized_lm_head_copy(target_lm_head, quantization)
+    if derived:
+        token_ids = None if vocab_path is None else _load_draft_vocab(vocab_path, head)
+        head = quantized_lm_head_copy(target_lm_head, quantization, token_ids)
     if draft_lm_head is not None:
         del draft_model.lm_head
     draft_model.lm_head = head
@@ -146,6 +168,7 @@ def load_eagle_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mod
         eagle_model,
         get_target_lm_head(target_model, target_language_model),
         speculative_config.draft_lm_head_quantization,
+        vocab_path=speculative_config.draft_lm_head_vocab,
     )
     if draft_head is not None:
         # MTP layers route logits through layer.shared_head.head, not

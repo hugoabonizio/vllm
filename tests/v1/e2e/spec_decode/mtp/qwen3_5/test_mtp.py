@@ -340,6 +340,52 @@ def test_mtp_draft_lm_head_quantization(
 
 
 @single_gpu_only
+def test_mtp_draft_lm_head_vocab(
+    sampling_config: SamplingParams, vllm_runner, tmp_path: Path
+):
+    """A draft head restricted to a token subset only changes drafting: greedy
+    outputs match stock MTP. With the subset covering the reference outputs,
+    acceptance stays within 10%; drafting outside it is never accepted."""
+    prompts = get_test_prompts(mm_enabled=False)
+    results = {}
+    vocabs = {"covering": tmp_path / "covering.json", "disjoint": None}
+    for vocab in (None, "covering", "disjoint"):
+        speculative_config = {"method": "mtp", "num_speculative_tokens": 3}
+        if vocab is not None:
+            speculative_config["draft_lm_head_vocab"] = str(vocabs[vocab])
+        with vllm_runner(
+            "Qwen/Qwen3.5-0.8B-Base",
+            block_size=None,
+            enable_chunked_prefill=None,
+            max_model_len=2048,
+            limit_mm_per_prompt={"image": 0, "video": 0},
+            speculative_config=speculative_config,
+            disable_log_stats=False,
+        ) as runner:
+            outputs = runner.llm.chat(prompts, sampling_config)
+            results[vocab] = (outputs, compute_acceptance_len(runner.llm.get_metrics()))
+        if vocab is None:
+            used = {t for o in outputs for t in o.outputs[0].token_ids}
+            used |= {t for o in outputs for t in o.prompt_token_ids}
+            vocabs["covering"].write_text(json.dumps(sorted(used)))
+            # One token the reference never uses: drafts are not accepted.
+            vocabs["disjoint"] = tmp_path / "disjoint.json"
+            vocabs["disjoint"].write_text(json.dumps([min(set(range(1000)) - used)]))
+
+    ref_outputs, ref_al = results.pop(None)
+    for vocab, (outputs, _) in results.items():
+        assert_request_outputs_match(
+            ref_outputs,
+            outputs,
+            required_matches=int(0.8 * len(ref_outputs)) + 1,
+            context=f"draft_lm_head_vocab={vocab}",
+        )
+    assert results["covering"][1] >= 0.9 * ref_al
+    # An acceptance length of 1 is the target's own token alone.
+    assert results["disjoint"][1] < 1.05
+
+
+@single_gpu_only
 @pytest.mark.skipif(
     not current_platform.is_cuda(), reason="nvfp4 needs a CUDA W4A16 kernel"
 )

@@ -2,8 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Online lm_head quantization: weight-only methods for the model's own
 lm_head, selected by a `quantization_config.targets` pattern naming it, and
-private quantized copies of an already-loaded lm_head for speculative-decoding
-drafters (`draft_lm_head_quantization`)."""
+private copies of an already-loaded lm_head for speculative-decoding drafters,
+quantized (`draft_lm_head_quantization`) and/or restricted to a token subset
+(`draft_lm_head_vocab`)."""
 
 from abc import abstractmethod
 from itertools import chain
@@ -21,6 +22,7 @@ from vllm.model_executor.kernels.linear import (
     choose_mp_linear_kernel,
 )
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
 from vllm.model_executor.layers.quantization.online.fp8 import (
     Fp8PtpcOnlineLinearMethod,
     OnlineLinearBase,
@@ -232,7 +234,31 @@ def lm_head_padding_size(tp_size: int) -> int:
     return lcm(DEFAULT_VOCAB_PADDING_SIZE, 16 * tp_size)
 
 
-def _quantize_copy(lm_head: ParallelLMHead, quantization: str) -> ParallelLMHead:
+class _VocabSubsetMethod(QuantizeMethodBase):
+    """Runs `base` on a head holding the rows of `token_ids` only, and scatters
+    its logits into rows of `vocab_width`, with -inf for every other token."""
+
+    def __init__(
+        self, base: QuantizeMethodBase, token_ids: torch.Tensor, vocab_width: int
+    ):
+        self.base = base
+        self.token_ids = token_ids
+        self.vocab_width = vocab_width
+
+    def create_weights(self, layer: Module, *weight_args, **extra_weight_attrs):
+        raise NotImplementedError("A vocabulary subset head is never loaded.")
+
+    def apply(
+        self, layer: Module, x: torch.Tensor, bias: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        logits = self.base.apply(layer, x, bias)[..., : self.token_ids.numel()]
+        out = logits.new_full((*logits.shape[:-1], self.vocab_width), float("-inf"))
+        return out.index_copy_(-1, self.token_ids, logits)
+
+
+def _derived_copy(
+    lm_head: ParallelLMHead, quantization: str | None, token_ids: torch.Tensor | None
+) -> ParallelLMHead:
     if (
         not isinstance(
             lm_head.quant_method, (UnquantizedEmbeddingMethod, UnquantizedLinearMethod)
@@ -241,26 +267,48 @@ def _quantize_copy(lm_head: ParallelLMHead, quantization: str) -> ParallelLMHead
         or lm_head.weight.dtype not in (torch.float16, torch.bfloat16)
     ):
         raise ValueError(
-            "Quantizing an lm_head copy needs an unquantized fp16/bf16 lm_head "
+            "Deriving an lm_head copy needs an unquantized fp16/bf16 lm_head "
             "without bias."
         )
+    weight = lm_head.weight.data
+    num_embeddings, org_num_embeddings = lm_head.num_embeddings, lm_head.org_vocab_size
+    padding_size = lm_head.padding_size
+    if token_ids is not None:
+        if lm_head.tp_size > 1:
+            raise ValueError(
+                "draft_lm_head_vocab needs an lm_head that is not sharded over "
+                "tensor parallel ranks."
+            )
+        # Unpadded, so the logits processor masks no padding of the subset.
+        weight = weight.index_select(0, token_ids)
+        num_embeddings = org_num_embeddings = token_ids.numel()
+        padding_size = 1
+    quant_method = (
+        UnquantizedEmbeddingMethod()
+        if quantization is None
+        else _LM_HEAD_METHODS[quantization]()
+    )
     # Online methods take their output dtype from the default dtype, which is
     # only the model dtype while the model itself is being built.
-    dtype = lm_head.weight.dtype
-    with set_default_torch_dtype(dtype):
+    with set_default_torch_dtype(weight.dtype):
         head = ParallelLMHead(
-            lm_head.num_embeddings,
+            num_embeddings,
             lm_head.embedding_dim,
-            params_dtype=dtype,
-            org_num_embeddings=lm_head.org_vocab_size,
-            padding_size=lm_head.padding_size,
+            params_dtype=weight.dtype,
+            org_num_embeddings=org_num_embeddings,
+            padding_size=padding_size,
             prefix=lm_head.prefix,
             disable_tp=lm_head.disable_tp,
-            quant_method=_LM_HEAD_METHODS[quantization](),
+            quant_method=quant_method,
         )
-    # Never loaded: a new param sharing the source storage, never a copy of it.
-    head.weight = torch.nn.Parameter(lm_head.weight.data, requires_grad=False)
+    # Never loaded: a new param sharing the source storage (or holding the
+    # subset rows), never a copy of the whole head.
+    head.weight = torch.nn.Parameter(weight, requires_grad=False)
     head.quant_method.process_weights_after_loading(head)
+    if token_ids is not None:
+        head.quant_method = _VocabSubsetMethod(
+            head.quant_method, token_ids, lm_head.num_embeddings_per_partition
+        )
     # The copy is never loaded. The online loader wrapper captures the layer,
     # so keeping it would leave each copy to the cycle collector.
     for param in head.parameters(recurse=False):
@@ -269,32 +317,40 @@ def _quantize_copy(lm_head: ParallelLMHead, quantization: str) -> ParallelLMHead
     return head
 
 
-# Each quantized copy maps to the head it is derived from. Weak keys, and no
-# module attribute, so the copy never owns the source as a submodule.
-_SOURCES: WeakKeyDictionary[Module, tuple[ParallelLMHead, str]] = WeakKeyDictionary()
+# Each derived copy maps to the head it is derived from and how. Weak keys,
+# and no module attribute, so the copy never owns the source as a submodule.
+_SOURCES: WeakKeyDictionary[
+    Module, tuple[ParallelLMHead, str | None, torch.Tensor | None]
+] = WeakKeyDictionary()
 
 
 def quantized_lm_head_copy(
-    lm_head: ParallelLMHead, quantization: Literal["fp8", "nvfp4"]
+    lm_head: ParallelLMHead,
+    quantization: Literal["fp8", "nvfp4"] | None,
+    token_ids: torch.Tensor | None = None,
 ) -> ParallelLMHead:
-    """A ParallelLMHead holding this rank's shard of `lm_head`, quantized.
+    """A ParallelLMHead holding this rank's shard of `lm_head`, quantized
+    and/or restricted to `token_ids`.
 
     "fp8" uses per-row weight and per-token activation scales on the platform's
     FP8 linear kernel; "nvfp4" is weight-only on the
-    platform's W4A16 kernel. `lm_head` is left
-    unchanged and no bf16 copy of its weight is made. The copy is derived state:
+    platform's W4A16 kernel. With `token_ids` (sorted, unique, on the head's
+    device), the copy holds those rows only and its logits keep the width of
+    `lm_head`'s, with -inf for the other tokens. `lm_head` is left unchanged,
+    and no bf16 copy of its whole weight is made. The copy is derived state:
     `refresh_quantized_lm_heads` re-derives it after `lm_head` changes.
     """
-    head = _quantize_copy(lm_head, quantization)
+    assert quantization is not None or token_ids is not None
+    head = _derived_copy(lm_head, quantization, token_ids)
     # Keep it out of layerwise reload, which would re-run
     # process_weights_after_loading on the already-quantized weight.
     get_layerwise_info(head).reset()
-    _SOURCES[head] = (lm_head, quantization)
+    _SOURCES[head] = (lm_head, quantization, token_ids)
     logger.info(
-        "Quantized a %s copy of the lm_head (%d x %d per rank).",
-        quantization,
-        head.output_size_per_partition,
-        head.input_size_per_partition,
+        "Derived a %s copy of the lm_head (%d x %d per rank).",
+        quantization or lm_head.weight.dtype,
+        head.num_embeddings_per_partition,
+        head.embedding_dim,
     )
     return head
 
@@ -308,7 +364,7 @@ def refresh_quantized_lm_heads(model: Module) -> None:
     for module in model.modules():
         if module not in _SOURCES:
             continue
-        fresh = _quantize_copy(*_SOURCES[module])
+        fresh = _derived_copy(*_SOURCES[module])
         for name, tensor in chain(
             fresh.named_parameters(recurse=False), fresh.named_buffers(recurse=False)
         ):

@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
+
 from vllm.config import ModelConfig, SpeculativeConfig
 from vllm.transformers_utils.configs.eagle import EAGLEConfig
 from vllm.transformers_utils.configs.speculators import SpeculatorsConfig
@@ -22,19 +24,24 @@ def check_draft_lm_head_quantization(spec: SpeculativeConfig) -> None:
     draft = spec.draft_model_config
     if (
         spec.draft_lm_head_quantization is not None
-        and draft is not None
-        and draft.head_dtype != draft.dtype
+        or spec.draft_lm_head_vocab is not None
+    ) and (draft is not None and draft.head_dtype != draft.dtype):
+        raise ValueError(
+            "draft_lm_head_quantization and draft_lm_head_vocab need the lm_head "
+            f"to run in the model dtype, got head_dtype={draft.head_dtype}."
+        )
+    if spec.draft_lm_head_vocab is not None and not os.path.isfile(
+        spec.draft_lm_head_vocab
     ):
         raise ValueError(
-            "draft_lm_head_quantization needs the lm_head to run in the "
-            f"model dtype, got head_dtype={draft.head_dtype}."
+            f"draft_lm_head_vocab {spec.draft_lm_head_vocab!r} is not a file."
         )
 
 
 class EagleSpeculatorConfig(DraftModelSpeculatorConfig):
     base_method = "eagle"
     speculator_class = "vllm.v1.worker.gpu.spec_decode.eagle.speculator.EagleSpeculator"
-    supported_options = frozenset({"draft_lm_head_quantization"})
+    supported_options = frozenset({"draft_lm_head_quantization", "draft_lm_head_vocab"})
     uses_target_hidden_states = True
     one_token_draft_decodes = True
     supports_watermarking = True

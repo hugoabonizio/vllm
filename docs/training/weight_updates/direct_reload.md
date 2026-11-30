@@ -49,8 +49,8 @@ arrives, and an update that delivers only one of them fails at finish.
 
 ## Refused Configurations
 
-- Weight offloading, `torchao` quantization, `draft_lm_head_quantization`, and
-  the `sharded_rdt` weight transfer backend.
+- Weight offloading, `torchao` quantization, `draft_lm_head_quantization`,
+  `draft_lm_head_vocab`, and the `sharded_rdt` weight transfer backend.
 - LoRA, in `auto` mode only.
 - Online quantization. With `VLLM_RELOAD_MODE=direct` the schemes in the table
   above reload directly, except `mxfp4` and `mxfp4_hadamard32` linear layers,

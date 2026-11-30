@@ -127,6 +127,7 @@ _QWEN3_OMNI_DSPARK_ARCHITECTURE = "Qwen3OmniDSparkModel"
 _METHOD_SPECIFIC_OPTIONS = (
     "dspark_draft_topk",
     "draft_lm_head_quantization",
+    "draft_lm_head_vocab",
     "index_share_for_mtp_iteration",
     "xpress_topc",
     "speculator_options",
@@ -536,6 +537,13 @@ class SpeculativeConfig:
     and per-token activation scales on the platform's FP8 linear kernel; "nvfp4" is
     weight-only on the platform's W4A16 kernel. The target verifies with its
     own head, so only the acceptance length can change."""
+    draft_lm_head_vocab: str | None = None
+    """Path to a JSON list of target token ids. The drafter's copy of a target
+    lm_head it shares (EAGLE and MTP) then computes logits for these tokens
+    only, and drafts no other token (FR-Spec, arXiv:2502.14856), which shrinks
+    the drafter's head GEMM on a large vocabulary. Combines with
+    `draft_lm_head_quantization`. The target verifies with its own head, so only
+    the acceptance length can change."""
     use_local_argmax_reduction: bool = False
     """Use vocab-parallel local argmax instead of all-gathering full logits
     for draft token generation. Reduces communication from O(vocab_size) to
@@ -736,6 +744,7 @@ class SpeculativeConfig:
             "code_revision",
             "index_share_for_mtp_iteration",
             "draft_lm_head_quantization",
+            "draft_lm_head_vocab",
             "use_local_argmax_reduction",
             "prompt_lookup_max",
             "prompt_lookup_min",

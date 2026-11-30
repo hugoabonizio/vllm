@@ -83,3 +83,13 @@ vllm serve XiaomiMiMo/MiMo-7B-Base \
   per lm_head weight, e.g. 0.6 or 0.35 GiB for a 248k x 2560 head; it is
   counted in the model weights, so with `--kv-cache-memory-bytes` leave room
   for it.
+- `"draft_lm_head_vocab": "<path>"` restricts that copy to the token ids
+  listed in a JSON file, e.g. the 32k tokens the model generates most often
+  (FR-Spec, [arXiv:2502.14856](https://arxiv.org/abs/2502.14856)). The
+  drafter computes logits for those tokens only and never drafts another
+  one, which cuts the draft head GEMM by the vocabulary ratio; it combines
+  with `draft_lm_head_quantization`. The target still verifies with its own
+  head, so outputs are unchanged and only the acceptance length can move:
+  rank the tokens on text close to your traffic. Without quantization, the
+  copy holds the selected rows in the model dtype. Tensor parallelism is
+  not supported.
