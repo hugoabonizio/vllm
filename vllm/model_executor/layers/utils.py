@@ -644,13 +644,6 @@ def cuda_skinny_unquantized_gemm_impl(
     from vllm.model_executor.kernels.linear.cute_dsl.skinny_gemm_plans import (
         get_skinny_gemm_plan,
     )
-    from vllm.model_executor.kernels.linear.triton_skinny_gemm import (
-        triton_skinny_gemm,
-    )
-    from vllm.model_executor.kernels.linear.triton_skinny_gemm_plans import (
-        get_triton_skinny_gemm_plan,
-        select_triton_skinny_gemm_config,
-    )
 
     plan = get_skinny_gemm_plan(weight.shape[0], weight.shape[1])
     config = None if plan is None else plan.get(x.shape[0])
@@ -662,19 +655,6 @@ def cuda_skinny_unquantized_gemm_impl(
         and row_stride_ok(x, config)
     ):
         return shape_dynamic_skinny_gemm(x, weight, config)
-    triton_plan = get_triton_skinny_gemm_plan("bf16", weight.shape[0], weight.shape[1])
-    triton_config = (
-        None
-        if triton_plan is None
-        else select_triton_skinny_gemm_config(triton_plan, x.shape[0])
-    )
-    if (
-        triton_config is not None
-        and x.dtype == torch.bfloat16
-        and weight.is_contiguous()
-        and x.stride(-1) == 1
-    ):
-        return triton_skinny_gemm(x, weight, triton_config, "bf16")
     return torch.nn.functional.linear(x, weight)
 
 
@@ -696,9 +676,6 @@ def maybe_use_skinny_gemm(layer: torch.nn.Module) -> None:
     from vllm.model_executor.kernels.linear.cute_dsl.skinny_gemm_plans import (
         get_skinny_gemm_plan,
     )
-    from vllm.model_executor.kernels.linear.triton_skinny_gemm_plans import (
-        get_triton_skinny_gemm_plan,
-    )
 
     weight = layer.weight
     if weight.ndim != 2:
@@ -708,10 +685,7 @@ def maybe_use_skinny_gemm(layer: torch.nn.Module) -> None:
         not envs.VLLM_BATCH_INVARIANT
         and weight.dtype == torch.bfloat16
         and getattr(layer, "bias", None) is None
-        and (
-            get_skinny_gemm_plan(*weight.shape) is not None
-            or get_triton_skinny_gemm_plan("bf16", *weight.shape) is not None
-        )
+        and get_skinny_gemm_plan(*weight.shape) is not None
     ):
         layer.use_skinny_gemm = True
 
