@@ -142,6 +142,7 @@ class Qwen3NextSparseMoeBlock(nn.Module):
         vllm_config: VllmConfig,
         prefix: str = "",
         reduce_results: bool = True,
+        defer_shared_expert_gate: bool = False,
     ):
         super().__init__()
 
@@ -231,11 +232,21 @@ class Qwen3NextSparseMoeBlock(nn.Module):
                 hidden_act=config.hidden_act,
                 quant_config=quant_config,
                 reduce_results=False,
-                expert_gate=self.shared_expert_gate,
+                # defer_shared_expert_gate: the MoE runner applies the gate in
+                # the kernel that adds the shared and routed outputs. Not when
+                # the shared expert is replicated: the block runs it itself.
+                expert_gate=None
+                if defer_shared_expert_gate and not self.replicate_shared_expert
+                else self.shared_expert_gate,
                 is_sequence_parallel=self.is_sequence_parallel,
                 disable_tp=self.replicate_shared_expert,
                 prefix=f"{prefix}.shared_expert",
             )
+        deferred_shared_expert_gate = (
+            self.shared_expert_gate
+            if self.shared_expert is not None and self.shared_expert.expert_gate is None
+            else None
+        )
 
         self.experts = FusedMoEFactory(
             shared_experts=(
@@ -258,6 +269,9 @@ class Qwen3NextSparseMoeBlock(nn.Module):
             shared_expert_prefix=f"{prefix}.shared_expert",
             shared_expert_gate=self.shared_expert_gate
             if self.shared_expert is None
+            else None,
+            runner_args={"deferred_shared_expert_gate": deferred_shared_expert_gate}
+            if deferred_shared_expert_gate is not None
             else None,
         )
 

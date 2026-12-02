@@ -20,6 +20,9 @@ from vllm.forward_context import (
     get_forward_context,
     is_forward_context_available,
 )
+from vllm.kernels.triton.fused_shared_expert_gate_add import (
+    fused_shared_expert_gate_add,
+)
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
@@ -273,6 +276,7 @@ class MoERunner(MoERunnerInterface):
         routed_output_transform: torch.nn.Module | None = None,
         routed_scaling_factor: float = 1.0,
         routed_scale_mode: RoutedScaleMode = RoutedScaleMode.ROUTER,
+        deferred_shared_expert_gate: torch.nn.Module | None = None,
     ):
         super().__init__()
         self.moe_config = moe_config
@@ -283,6 +287,17 @@ class MoERunner(MoERunnerInterface):
         self.routed_scale_mode = routed_scale_mode
         self.gate = gate
         self.shared_expert_gate = shared_expert_gate
+        # A Linear(hidden_size, 1) whose sigmoid scales the output of
+        # `shared_experts`, which then leave it out. The combine applies it in
+        # the same kernel that adds the shared and routed outputs.
+        if deferred_shared_expert_gate is not None and (
+            shared_experts is None or routed_output_transform is not None
+        ):
+            raise ValueError(
+                "deferred_shared_expert_gate needs shared_experts and no "
+                "routed_output_transform."
+            )
+        self.deferred_shared_expert_gate = deferred_shared_expert_gate
         self.routed_experts = routed_experts
         self.enable_dbo = enable_dbo
 
@@ -848,9 +863,18 @@ class MoERunner(MoERunnerInterface):
             )
         else:
             fused_output = self.apply_routed_output_transform(fused_output)
-            result = (
-                fused_output if shared_output is None else shared_output + fused_output
-            )
+            if self.deferred_shared_expert_gate is not None:
+                assert shared_output is not None and shared_experts_input is not None
+                result = fused_shared_expert_gate_add(
+                    shared_experts_input,
+                    self.deferred_shared_expert_gate.weight,
+                    shared_output,
+                    fused_output,
+                )
+            elif shared_output is None:
+                result = fused_output
+            else:
+                result = shared_output + fused_output
 
         result = self._maybe_reduce_final_output(
             result, og_hidden_dim_post_xform, fused_output_is_reduced

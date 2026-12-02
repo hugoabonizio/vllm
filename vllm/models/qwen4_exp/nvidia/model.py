@@ -181,7 +181,10 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
         reduce_results: bool = True,
     ) -> None:
         super().__init__(
-            vllm_config=vllm_config, prefix=prefix, reduce_results=reduce_results
+            vllm_config=vllm_config,
+            prefix=prefix,
+            reduce_results=reduce_results,
+            defer_shared_expert_gate=True,
         )
         if self.replicate_shared_expert and not self.is_sequence_parallel:
             # Reduce routed outputs before adding replicated shared outputs.
