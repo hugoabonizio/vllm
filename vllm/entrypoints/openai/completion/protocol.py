@@ -29,12 +29,12 @@ from vllm.entrypoints.generate.base.protocol import (
 from vllm.entrypoints.openai.utils import validate_integer_input
 from vllm.entrypoints.serve.engine.protocol import OpenAIBaseModel, UsageInfo
 from vllm.exceptions import VLLMValidationError
-from vllm.logger import init_logger
 from vllm.logprobs import Logprob
 from vllm.outputs import WeightVersionSpan
 from vllm.renderers import TokenizeParams
 from vllm.sampling_params import (
     BeamSearchParams,
+    ReasoningEndStr,
     RepetitionDetectionParams,
     RequestOutputKind,
     SamplingParams,
@@ -43,9 +43,6 @@ from vllm.sampling_params import (
 )
 from vllm.utils import random_uuid
 from vllm.utils.collection_utils import is_list_of
-
-logger = init_logger(__name__)
-
 
 _INT64_MIN = -(2**63)
 _INT64_MAX = 2**63 - 1
@@ -291,6 +288,7 @@ class CompletionRequest(OpenAIBaseModel):
             "-1 means unlimited (treated as unset)."
         ),
     )
+    reasoning_end_str: ReasoningEndStr = None
 
     stream_interval: Annotated[int, Field(ge=1, le=_INT64_MAX)] | None = Field(
         default=None,
@@ -440,6 +438,7 @@ class CompletionRequest(OpenAIBaseModel):
             skip_clone=True,  # Created fresh per request, safe to skip clone
             repetition_detection=self.repetition_detection,
             thinking_token_budget=self.thinking_token_budget,
+            reasoning_end_str=self.reasoning_end_str,
             routed_experts_prompt_start=self.routed_experts_prompt_start,
         )
 
@@ -526,6 +525,16 @@ class CompletionRequest(OpenAIBaseModel):
             )
         validate_structured_outputs_structural_tag(structured_outputs_kwargs)
         return data
+
+    @model_validator(mode="after")
+    def check_reasoning_end_str(self) -> "CompletionRequest":
+        # After validation, so that `use_beam_search` is already a bool.
+        if self.reasoning_end_str is not None and self.use_beam_search:
+            raise VLLMValidationError(
+                "`reasoning_end_str` is not supported with beam search.",
+                parameter="reasoning_end_str",
+            )
+        return self
 
     @model_validator(mode="before")
     @classmethod

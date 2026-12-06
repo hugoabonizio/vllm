@@ -29,6 +29,7 @@ vLLM currently supports the following reasoning models:
 | [Kolibri 1](https://huggingface.co/Aleph-Alpha/Kolibri-1) | `hf` | `json`, `regex` | ✅ |
 | [MiniMax-M2](https://huggingface.co/MiniMaxAI/MiniMax-M2) | `minimax_m2_append_think` | `json`, `regex` | ✅ |
 | [Qwen3 series](https://huggingface.co/collections/Qwen/qwen3-67dd247413f0e2e4f653967f) | `qwen3` | `json`, `regex` | ✅ |
+| [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) | `qwen4` | `json`, `regex` | ✅ |
 | [QwQ-32B](https://huggingface.co/Qwen/QwQ-32B) | `deepseek_r1` | `json`, `regex` | ✅ |
 | [Ripple-65B Preview](https://huggingface.co/ricursiveAI/Ripple-65B-Preview) | `ripple` | `json`, `regex` | ✅ |
 | [Step-3.5 / Step-3.7 Flash](https://huggingface.co/stepfun-ai/Step-3.5-Flash) | `step3p5` | `json`, `regex` | ✅ |
@@ -338,6 +339,27 @@ outputs = llm.chat(messages, sampling_params=sampling_params)
 for output in outputs:
     print("text:", output.outputs[0].text)
 ```
+
+### Per-Request End String
+
+`reasoning_end_str` in `--reasoning-config` is the server-wide default. A request can override it with its own `reasoning_end_str`, for example to use a transition phrase in the user's language, without restarting the server:
+
+```bash
+curl http://localhost:8000/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "Qwen/Qwen3-0.6B",
+    "messages": [
+      { "role": "user", "content": "9,11 e 9,8: qual é maior?" }
+    ],
+    "thinking_token_budget": 10,
+    "reasoning_end_str": "Preciso dar a resposta com base no raciocínio até aqui.</think>"
+  }'
+```
+
+The field is accepted by the Chat Completions, Completions, Responses and Anthropic Messages APIs (where the budget comes from `thinking.budget_tokens`), and offline as `SamplingParams(thinking_token_budget=10, reasoning_end_str=...)`. It only takes effect together with `thinking_token_budget`, and it is rejected together with `use_beam_search`. The Rust frontend (`VLLM_USE_RUST_FRONTEND=1`) does not support it yet and rejects it with a 400 error.
+
+The string must end with the reasoning end marker (e.g. `</think>`) and must not contain that marker earlier, the reasoning start marker, or, before its last token, a token that ends the request (the EOS token unless `ignore_eos` is set, or any of `stop_token_ids`), all compared as tokens. It may tokenize to at most 128 tokens. Otherwise, the request is rejected: vLLM stops forcing as soon as it sees the end marker, the reasoning parser splits reasoning from content on it, and a stop token would end the request before the answer. The end marker comes from `--reasoning-parser`. Without a parser, the end marker is the server's whole `reasoning_end_str`, so per-request strings can only add text before it.
 
 ## Automatic `enable_thinking` Activation
 
